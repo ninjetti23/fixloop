@@ -1,0 +1,272 @@
+#!/usr/bin/env node
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Command, CommanderError, Option } from "commander";
+import { scoreVector } from "./cvss.js";
+import { fingerprint, normalizeCwe, normalizePath } from "./fingerprint.js";
+import {
+  emptyLedger,
+  findById,
+  load,
+  nextId,
+  replace,
+  save,
+  transition,
+} from "./ledger.js";
+import {
+  RawFindings,
+  SEVERITIES,
+  STATUSES,
+  type Finding,
+  type Ledger,
+} from "./schema.js";
+
+export interface CliResult {
+  code: number;
+  out: string;
+  err: string;
+}
+
+const WORK_DIRS = ["checks", "target", "rounds"];
+
+export async function runCli(args: string[], { cwd }: { cwd: string }): Promise<CliResult> {
+  let out = "";
+  let err = "";
+  const print = (s = "") => {
+    out += s + "\n";
+  };
+
+  const program = new Command("fixloop")
+    .description("Agent-driven vulnerability remediation loop")
+    .option("--ledger <path>", "ledger file", "ledger.json")
+    .exitOverride()
+    .configureOutput({
+      writeOut: (s) => (out += s),
+      writeErr: (s) => (err += s),
+    });
+
+  const ledgerPath = () => resolve(cwd, program.opts<{ ledger: string }>().ledger);
+  const update = (fn: (l: Ledger) => Ledger) => {
+    const path = ledgerPath();
+    save(path, fn(load(path)));
+  };
+
+  program
+    .command("init")
+    .description("create an empty ledger and the working folders")
+    .option("--force", "overwrite an existing ledger")
+    .action((opts: { force?: boolean }) => {
+      const path = ledgerPath();
+      if (existsSync(path) && !opts.force) {
+        throw new Error(`${path} already exists; pass --force to replace it`);
+      }
+      for (const d of WORK_DIRS) mkdirSync(join(dirname(path), d), { recursive: true });
+      save(path, emptyLedger());
+      print(`Created ${path}`);
+    });
+
+  program
+    .command("import <file>")
+    .description("validate raw scanner output and add it to the ledger as new findings")
+    .action((file: string) => {
+      const src = resolve(cwd, file);
+      const raws = parseRawFindings(src);
+      const now = new Date();
+      update((ledger) => {
+        const added: Finding[] = [];
+        let working: Ledger = ledger;
+        raws.forEach((raw, i) => {
+          let cvss;
+          if (raw.cvssVector) {
+            try {
+              cvss = scoreVector(raw.cvssVector);
+            } catch (e) {
+              throw new Error(`${src}: [${i}].cvssVector: ${(e as Error).message}`);
+            }
+          }
+          const f: Finding = {
+            id: nextId(working),
+            fingerprint: fingerprint(raw.cwe, raw.location.file, raw.location.snippet),
+            title: raw.title,
+            cwe: normalizeCwe(raw.cwe),
+            ...(cvss ? { cvss } : {}),
+            location: { ...raw.location, file: normalizePath(raw.location.file) },
+            description: raw.description,
+            evidence: raw.evidence,
+            status: "new",
+            round: 0,
+            history: [
+              { at: now.toISOString(), from: "new", to: "new", by: "scanner", note: `imported from ${basename(src)}` },
+            ],
+          };
+          added.push(f);
+          working = { ...working, findings: [...working.findings, f] };
+        });
+        const range = added.length ? ` (${added[0]!.id}..${added.at(-1)!.id})` : "";
+        print(`Imported ${added.length} finding${added.length === 1 ? "" : "s"}${range}`);
+        return working;
+      });
+    });
+
+  program
+    .command("dedupe")
+    .description("mark new findings whose fingerprint matches an earlier finding as duplicates")
+    .action(() => {
+      update((ledger) => {
+        const originals = new Map<string, string>();
+        for (const f of [...ledger.findings].sort(byId)) {
+          if (f.status !== "duplicate" && !originals.has(f.fingerprint)) {
+            originals.set(f.fingerprint, f.id);
+          }
+        }
+        let n = 0;
+        let next = ledger;
+        for (const f of ledger.findings) {
+          const original = originals.get(f.fingerprint);
+          if (f.status === "new" && original && original !== f.id) {
+            next = replace(next, transition(f, "duplicate", "triage", { duplicateOf: original }));
+            print(`${f.id} is a duplicate of ${original}`);
+            n++;
+          }
+        }
+        print(`${n} duplicate${n === 1 ? "" : "s"} found`);
+        return next;
+      });
+    });
+
+  program
+    .command("triage <id>")
+    .description("record a triage decision for a new finding")
+    .addOption(new Option("--status <status>", "decision").choices(["open", "false_positive"]).makeOptionMandatory())
+    .option("--reason <text>", "why (required for false_positive)")
+    .action((id: string, opts: { status: "open" | "false_positive"; reason?: string }) => {
+      update((ledger) => {
+        const f = transition(findById(ledger, id), opts.status, "triage", { reason: opts.reason });
+        print(`${id}: ${opts.status}`);
+        return replace(ledger, f);
+      });
+    });
+
+  program
+    .command("score <id>")
+    .description("set a finding's CVSS 3.1 vector and compute its score")
+    .requiredOption("--vector <vector>", 'e.g. "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"')
+    .action((id: string, opts: { vector: string }) => {
+      update((ledger) => {
+        const cvss = scoreVector(opts.vector);
+        print(`${id}: ${cvss.score.toFixed(1)} ${cvss.severity}`);
+        return replace(ledger, { ...findById(ledger, id), cvss });
+      });
+    });
+
+  program
+    .command("list")
+    .description("list findings")
+    .addOption(new Option("--status <status>").choices(STATUSES))
+    .addOption(new Option("--severity <severity>").choices(SEVERITIES))
+    .action((opts: { status?: string; severity?: string }) => {
+      const rows = load(ledgerPath()).findings.filter(
+        (f) =>
+          (!opts.status || f.status === opts.status) &&
+          (!opts.severity || f.cvss?.severity === opts.severity),
+      );
+      if (!rows.length) return print("No findings.");
+      print(
+        table(
+          ["ID", "STATUS", "SEVERITY", "CWE", "TITLE"],
+          rows.map((f) => [
+            f.id,
+            f.status,
+            f.cvss ? `${f.cvss.severity} ${f.cvss.score.toFixed(1)}` : "-",
+            f.cwe,
+            f.title,
+          ]),
+        ),
+      );
+    });
+
+  program
+    .command("show <id>")
+    .description("show one finding and its history")
+    .action((id: string) => {
+      const f = findById(load(ledgerPath()), id);
+      const loc = [f.location.file, f.location.line].filter(Boolean).join(":");
+      print(`${f.id}  ${f.title}`);
+      print(`status:      ${f.status}${f.duplicateOf ? ` (of ${f.duplicateOf})` : ""}`);
+      print(`cwe:         ${f.cwe}`);
+      print(`cvss:        ${f.cvss ? `${f.cvss.score.toFixed(1)} ${f.cvss.severity}  ${f.cvss.vector}` : "-"}`);
+      print(`location:    ${loc}${f.location.endpoint ? `  (${f.location.endpoint})` : ""}`);
+      print(`fingerprint: ${f.fingerprint.slice(0, 12)}`);
+      if (f.falsePositiveReason) print(`fp reason:   ${f.falsePositiveReason}`);
+      if (f.deferred) print(`deferred:    ${f.deferred.reason} (revisit ${f.deferred.until})`);
+      if (f.dispute) print(`dispute:     ${f.dispute.rationale}${f.dispute.outcome ? ` [${f.dispute.outcome}]` : ""}`);
+      print();
+      print(f.description);
+      print();
+      print(`Evidence: ${f.evidence}`);
+      if (f.location.snippet) {
+        print();
+        print(f.location.snippet);
+      }
+      print();
+      print("History:");
+      for (const h of f.history) {
+        print(`  ${h.at}  ${h.from} -> ${h.to} (${h.by})${h.note ? ` ${h.note}` : ""}`);
+      }
+    });
+
+  try {
+    await program.parseAsync(args, { from: "user" });
+    return { code: 0, out, err };
+  } catch (e) {
+    if (e instanceof CommanderError) return { code: e.exitCode, out, err };
+    err += `error: ${(e as Error).message}\n`;
+    return { code: 1, out, err };
+  }
+}
+
+function parseRawFindings(path: string) {
+  let json: unknown;
+  try {
+    json = JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    throw new Error(`cannot read ${path}: ${(e as Error).message}`);
+  }
+  const parsed = RawFindings.safeParse(json);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => {
+      const [index, ...rest] = i.path;
+      const where = index === undefined ? "(root)" : `[${index}]${rest.map((p) => `.${p}`).join("")}`;
+      return `  ${where}: ${i.message}`;
+    });
+    throw new Error(`${path} has invalid findings:\n${issues.join("\n")}`);
+  }
+  return parsed.data;
+}
+
+const byId = (a: Finding, b: Finding) => Number(a.id.slice(2)) - Number(b.id.slice(2));
+
+function table(header: string[], rows: string[][]): string {
+  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i]!.length)));
+  const line = (cells: string[]) =>
+    cells.map((c, i) => (i === cells.length - 1 ? c : c.padEnd(widths[i]!))).join("  ");
+  return [line(header), ...rows.map(line)].join("\n");
+}
+
+function isMain(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
+  const r = await runCli(process.argv.slice(2), { cwd: process.cwd() });
+  process.stdout.write(r.out);
+  process.stderr.write(r.err);
+  process.exitCode = r.code;
+}

@@ -1,0 +1,60 @@
+[
+  {
+    "title": "SQL injection in product search",
+    "cwe": "CWE-89",
+    "location": {
+      "file": "routes/search.ts",
+      "line": 23,
+      "endpoint": "GET /rest/products/search",
+      "snippet": "models.sequelize.query(`SELECT * FROM Products WHERE ((name LIKE '%${criteria}%' OR description LIKE '%${criteria}%') AND deletedAt IS NULL) ORDER BY name`)"
+    },
+    "description": "The q parameter is interpolated into a raw SQL query.",
+    "evidence": "Template literal with user input passed to sequelize.query.",
+    "cvssVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+  },
+  {
+    "title": "SQLi in search endpoint",
+    "cwe": "cwe-89",
+    "location": {
+      "file": "./routes/search.ts",
+      "line": 24,
+      "snippet": "models.sequelize.query(`SELECT * FROM Products\n    WHERE ((name LIKE '%${criteria}%' OR description LIKE '%${criteria}%') AND deletedAt IS NULL)\n    ORDER BY name`)"
+    },
+    "description": "Same flaw reported again at a shifted line with reflowed whitespace.",
+    "evidence": "Raw query with interpolation."
+  },
+  {
+    "title": "SQL injection in login",
+    "cwe": "CWE-89",
+    "location": {
+      "file": "routes/login.ts",
+      "line": 34,
+      "endpoint": "POST /rest/user/login",
+      "snippet": "models.sequelize.query(`SELECT * FROM Users WHERE email = '${req.body.email || ''}' AND password = '${security.hash(req.body.password || '')}' AND deletedAt IS NULL`, { model: UserModel, plain: true })"
+    },
+    "description": "The email field is interpolated into a raw SQL query.",
+    "evidence": "Template literal with request body passed to sequelize.query."
+  },
+  {
+    "title": "Login SQL injection (duplicate report)",
+    "cwe": "CWE89",
+    "location": {
+      "file": "routes\\login.ts",
+      "line": 40,
+      "snippet": "  models.sequelize.query(`SELECT * FROM Users WHERE email = '${req.body.email || ''}' AND password = '${security.hash(req.body.password || '')}' AND deletedAt IS NULL`, { model: UserModel, plain: true })  "
+    },
+    "description": "Duplicate with Windows path separators and a CWE typo.",
+    "evidence": "Raw query with interpolation."
+  },
+  {
+    "title": "Hard-coded JWT signing key",
+    "cwe": "CWE-798",
+    "location": {
+      "file": "lib/insecurity.ts",
+      "line": 23,
+      "snippet": "const privateKey = '-----BEGIN RSA PRIVATE KEY-----"
+    },
+    "description": "The RSA private key used to sign JWTs is committed to the source.",
+    "evidence": "A literal private key assigned to a constant."
+  }
+]
