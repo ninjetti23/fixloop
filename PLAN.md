@@ -16,12 +16,12 @@ An agent-driven vulnerability remediation loop: scan, triage, hand off to develo
 | CLI | `commander` | Simple, well known |
 | Schemas | `zod` | Validates findings and parsed handback files |
 | Ledger | `ledger.json` committed to the repo | Readable and git-diffable, so the history shows in commits |
-| Handoff files | Markdown with YAML frontmatter, read with `gray-matter` | Developers fill them in by hand |
+| Handoff files | Markdown with YAML frontmatter, read with `js-yaml` (FAILSAFE schema) | Developers fill them in by hand; every value stays a string, so SHAs and dates are never mangled |
 | Tests | `vitest` | Fast, TypeScript-native |
 | Verification | Docker and Docker Compose | Starts the target app and checks each fix |
 | CI | GitHub Actions | Runs lint and tests on every push |
 
-To swap in Python later: Typer, Pydantic, `python-frontmatter`, pytest. The design stays the same.
+To swap in Python later: Typer, Pydantic, PyYAML (`BaseLoader`), pytest. The design stays the same.
 
 ## Repo layout
 
@@ -33,6 +33,7 @@ fixloop/
     schema.ts         # zod schemas: Finding, Cvss, HandbackForm
     fingerprint.ts    # dedupe hashing
     cvss.ts           # parse a CVSS 3.1 vector into a score and severity
+    frontmatter.ts    # split and parse form frontmatter
     handoff.ts        # write markdown forms
     handback.ts       # parse filled forms and apply them to the ledger
     reverify.ts       # run verification checks in Docker
@@ -62,10 +63,12 @@ Finding {
   location: { file: string; line?: number; endpoint?: string; snippet?: string }  // snippet feeds the fingerprint
   description: string
   evidence: string           // why the scanner believes it is real
+  remediation?: string       // suggested fix, shown on the form
   status: Status
   duplicateOf?: string       // id of the original finding
   round: number              // the handoff round it is in
   check?: string             // path to its verification script in checks/
+  fixRef?: string            // commit SHA or patch path from the latest claimed fix
   dispute?: { rationale: string; outcome?: "accepted" | "rejected"; reviewerNote?: string }
   deferred?: { reason: string; until: string }   // until is YYYY-MM-DD
   falsePositiveReason?: string
@@ -97,8 +100,8 @@ Any transition not on this map throws an error. Every transition appends to `his
 | `fixloop dedupe` | Marks findings with a matching fingerprint as `duplicate` of the earliest one |
 | `fixloop triage <id> --status open\|false_positive --reason "…"` | Records the triage decision |
 | `fixloop score <id> --vector "CVSS:3.1/AV:N/…"` | Stores the vector and computes score and severity |
-| `fixloop handoff --round N` | Writes one form per open finding to `rounds/round-N/`, sorted by severity, and marks them `handed_off` |
-| `fixloop handback <dir>` | Parses filled forms, validates them and applies the transitions |
+| `fixloop handoff [--round N]` | Writes one form per open, not_fixed or due deferred finding to `rounds/round-NN/`, sorted by severity, with an `INDEX.md`, and marks them `handed_off`. The round defaults to the next one |
+| `fixloop handback <dir> [--dry-run] [--allow-blank]` | Parses filled forms, validates all of them and applies the transitions only if every form is valid |
 | `fixloop reverify` | Runs each `fix_claimed` finding's check against the container and marks it `verified_fixed` or `not_fixed` |
 | `fixloop report` | Writes `REPORT.md`: counts by status and severity, noise reduction, open items by round |
 | `fixloop list [--status …]`, `fixloop show <id>` | Inspects the ledger |
@@ -124,7 +127,7 @@ defer_until:     # YYYY-MM-DD, required if deferred
 <free text; for a dispute, explain why this is not a real issue>
 ```
 
-`handback` rejects a form with a missing or invalid `decision`, or a missing required field, and names the file and the field.
+`handback` rejects a form with a missing or invalid `decision`, or a missing required field, and names the file and the field. Notes are required for `deferred` and `dispute`. It also rejects unknown or mismatched ids, findings not in `handed_off`, forms from an earlier round and duplicate forms. If any form is bad, nothing is applied.
 
 ## Reverify design
 
@@ -147,17 +150,17 @@ Each skill calls the CLI. The skills supply the judgment; the CLI keeps the ledg
 ### Stage 1: ledger and CLI core
 Build: `schema.ts`, `ledger.ts`, `fingerprint.ts`, `cvss.ts`, and the commands `init`, `import`, `dedupe`, `triage`, `score`, `list`, `show`. Set up GitHub Actions.
 Done when:
-- [ ] Every legal transition is tested, and every illegal one throws.
-- [ ] Dedupe catches the same flaw reported at a different line number or with different whitespace.
+- [x] Every legal transition is tested, and every illegal one throws.
+- [x] Dedupe catches the same flaw reported at a different line number or with different whitespace.
 - [ ] CVSS scores match the official FIRST calculator for 5 sample vectors.
-- [ ] CI is green and the repo is public with a short README.
+- [x] CI is green and the repo is public with a short README.
 
 ### Stage 2: handoff and handback
 Build: `handoff.ts`, `handback.ts`, and the handoff and handback skills.
 Done when:
-- [ ] A round goes from forms written, to forms filled, to ledger updated.
-- [ ] Bad forms are rejected with clear errors (tested).
-- [ ] A finding marked not fixed reappears in the next round with notes.
+- [x] A round goes from forms written, to forms filled, to ledger updated.
+- [x] Bad forms are rejected with clear errors (tested).
+- [x] A finding marked not fixed reappears in the next round with notes.
 
 ### Stage 3: reverify in Docker
 Build: `target/docker-compose.yml` for Juice Shop, `reverify.ts`, the first check scripts, and the reverify skill.
