@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Command, CommanderError, Option } from "commander";
+import { Command, CommanderError, InvalidArgumentError, Option } from "commander";
 import { scoreVector } from "./cvss.js";
 import { fingerprint, normalizeCwe, normalizePath } from "./fingerprint.js";
+import { nextRound, planRound, roundDir, writeRound } from "./handoff.js";
 import {
   emptyLedger,
   findById,
+  isRealDate,
   load,
   nextId,
   replace,
@@ -94,6 +96,7 @@ export async function runCli(args: string[], { cwd }: { cwd: string }): Promise<
             location: { ...raw.location, file: normalizePath(raw.location.file) },
             description: raw.description,
             evidence: raw.evidence,
+            ...(raw.remediation ? { remediation: raw.remediation } : {}),
             status: "new",
             round: 0,
             history: [
@@ -158,6 +161,31 @@ export async function runCli(args: string[], { cwd }: { cwd: string }): Promise<
         print(`${id}: ${cvss.score.toFixed(1)} ${cvss.severity}`);
         return replace(ledger, { ...findById(ledger, id), cvss });
       });
+    });
+
+  program
+    .command("handoff")
+    .description("write a form for each finding ready for developers and mark them handed_off")
+    .option("--round <n>", "round number (default: the next one)", parseRound)
+    .option("--today <date>", "treat this YYYY-MM-DD date as today", parseDate)
+    .action((opts: { round?: number; today?: string }) => {
+      const path = ledgerPath();
+      const ledger = load(path);
+      const round = opts.round ?? nextRound(ledger);
+      const today = opts.today ?? localToday();
+      const plan = planRound(ledger, round, today);
+      if (plan.untriaged) {
+        print(`Warning: ${plan.untriaged} finding${plan.untriaged === 1 ? " is" : "s are"} still new and not handed off; triage first.`);
+      }
+      if (!plan.picked.length) return print("Nothing to hand off.");
+
+      const dir = roundDir(dirname(path), round);
+      writeRound(dir, plan, round, today);
+      save(path, plan.ledger);
+      const n = plan.picked.length;
+      print(`Round ${round}: handed off ${n} finding${n === 1 ? "" : "s"} to ${relative(cwd, dir) || "."}`);
+      if (plan.carriedOver.length) print(`Carried over: ${plan.carriedOver.join(", ")}`);
+      if (plan.reopened.length) print(`Reopened after deferral: ${plan.reopened.join(", ")}`);
     });
 
   program
@@ -243,6 +271,22 @@ function parseRawFindings(path: string) {
     throw new Error(`${path} has invalid findings:\n${issues.join("\n")}`);
   }
   return parsed.data;
+}
+
+function parseRound(value: string): number {
+  if (!/^\d+$/.test(value) || Number(value) < 1) throw new InvalidArgumentError("must be a whole number, 1 or more");
+  return Number(value);
+}
+
+function parseDate(value: string): string {
+  if (!isRealDate(value)) throw new InvalidArgumentError("must be a real date in YYYY-MM-DD");
+  return value;
+}
+
+/** Today's date in the local time zone, as YYYY-MM-DD. */
+function localToday(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 const byId = (a: Finding, b: Finding) => Number(a.id.slice(2)) - Number(b.id.slice(2));
