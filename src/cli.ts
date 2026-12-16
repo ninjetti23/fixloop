@@ -82,7 +82,7 @@ export async function runCli(args: string[], { cwd }: { cwd: string }): Promise<
             try {
               cvss = scoreVector(raw.cvssVector);
             } catch (e) {
-              throw new Error(`${src}: [${i}].cvssVector: ${(e as Error).message}`);
+              throw new Error(`${src}: [${i}].cvssVector: ${(e as Error).message}`, { cause: e });
             }
           }
           const f: Finding = {
@@ -231,13 +231,13 @@ function parseRawFindings(path: string) {
   try {
     json = JSON.parse(readFileSync(path, "utf8"));
   } catch (e) {
-    throw new Error(`cannot read ${path}: ${(e as Error).message}`);
+    throw new Error(`cannot read ${path}: ${(e as Error).message}`, { cause: e });
   }
   const parsed = RawFindings.safeParse(json);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => {
       const [index, ...rest] = i.path;
-      const where = index === undefined ? "(root)" : `[${index}]${rest.map((p) => `.${p}`).join("")}`;
+      const where = index === undefined ? "(root)" : `[${String(index)}]${rest.map((p) => `.${String(p)}`).join("")}`;
       return `  ${where}: ${i.message}`;
     });
     throw new Error(`${path} has invalid findings:\n${issues.join("\n")}`);

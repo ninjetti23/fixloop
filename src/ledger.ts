@@ -144,7 +144,7 @@ export function load(path: string): Ledger {
     text = readFileSync(path, "utf8");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(`no ledger at ${path}; run "fixloop init" first`);
+      throw new Error(`no ledger at ${path}; run "fixloop init" first`, { cause: e });
     }
     throw e;
   }
@@ -152,11 +152,11 @@ export function load(path: string): Ledger {
   try {
     json = JSON.parse(text);
   } catch (e) {
-    throw new Error(`${path} is not valid JSON: ${(e as Error).message}`);
+    throw new Error(`${path} is not valid JSON: ${(e as Error).message}`, { cause: e });
   }
   const parsed = Ledger.safeParse(json);
   if (!parsed.success) {
-    const issues = parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`).join("\n");
+    const issues = parsed.error.issues.map((i) => `  ${i.path.map(String).join(".")}: ${i.message}`).join("\n");
     throw new Error(`${path} is not a valid ledger:\n${issues}`);
   }
   return parsed.data;

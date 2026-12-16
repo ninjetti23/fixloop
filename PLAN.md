@@ -12,7 +12,7 @@ An agent-driven vulnerability remediation loop: scan, triage, hand off to develo
 
 | Piece | Choice | Why |
 |---|---|---|
-| Language | TypeScript, Node 20+ | Strongest language; Juice Shop is TypeScript too |
+| Language | TypeScript, Node 22.12+ | Strongest language; Juice Shop is TypeScript too |
 | CLI | `commander` | Simple, well known |
 | Schemas | `zod` | Validates findings and parsed handback files |
 | Ledger | `ledger.json` committed to the repo | Readable and git-diffable, so the history shows in commits |

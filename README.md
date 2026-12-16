@@ -27,7 +27,7 @@ npm run build
 npx fixloop --help        # or, during development: npm run dev -- --help
 ```
 
-Requires Node 20+.
+Requires Node 22.12+.
 
 ## Commands (Stage 1)
 
