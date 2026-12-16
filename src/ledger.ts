@@ -39,11 +39,14 @@ export interface TransitionOptions {
   duplicateOf?: string;
   /** Revisit date for deferred, YYYY-MM-DD. */
   until?: string;
+  /** Commit SHA or patch file: required for fix_claimed. */
+  fixRef?: string;
   note?: string;
   now?: Date;
 }
 
-function isRealDate(s: string): boolean {
+/** True for a YYYY-MM-DD string that names a real calendar date. */
+export function isRealDate(s: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s);
@@ -72,6 +75,9 @@ export function transition(f: Finding, to: Status, by: Actor, opts: TransitionOp
       note ??= reason;
       break;
     }
+    case "fix_claimed":
+      next.fixRef = requireText(f.id, to, "a fix reference (fixRef)", opts.fixRef);
+      break;
     case "duplicate": {
       const of = requireText(f.id, to, "duplicateOf", opts.duplicateOf);
       if (of === f.id) throw new MissingFieldError(`${f.id}: cannot be a duplicate of itself`);

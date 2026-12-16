@@ -39,6 +39,7 @@ const REQUIRED: Partial<Record<Status, TransitionOptions>> = {
   duplicate: { duplicateOf: "F-0002" },
   deferred: { reason: "needs a schema migration", until: "2027-03-01" },
   disputed: { reason: "input is a constant" },
+  fix_claimed: { fixRef: "abc1234" },
 };
 
 const LEGAL: [Status, Status][] = [
@@ -140,6 +141,16 @@ describe("transition", () => {
   it("clears the deferral when a deferred finding reopens", () => {
     const d = transition(finding("handed_off"), "deferred", "dev", { reason: "r", until: "2027-01-01" });
     expect(transition(d, "open", "triage").deferred).toBeUndefined();
+  });
+
+  it("requires a fix reference to claim a fix, and keeps the latest one", () => {
+    expect(() => transition(finding("handed_off"), "fix_claimed", "dev")).toThrow(/fixRef/);
+    const claimed = transition(finding("handed_off"), "fix_claimed", "dev", { fixRef: " abc1234 " });
+    expect(claimed.fixRef).toBe("abc1234");
+    const failed = transition(claimed, "not_fixed", "reverify");
+    expect(failed.fixRef).toBe("abc1234");
+    const again = transition(transition(failed, "handed_off", "triage"), "fix_claimed", "dev", { fixRef: "def5678" });
+    expect(again.fixRef).toBe("def5678");
   });
 
   it("records the dispute rationale", () => {

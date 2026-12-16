@@ -73,11 +73,15 @@ export const Finding = z.object({
   location: Location,
   description: z.string(),
   evidence: z.string(),
+  /** Suggested fix, shown on the handoff form. */
+  remediation: z.string().optional(),
   status: Status,
   duplicateOf: FindingId.optional(),
   falsePositiveReason: z.string().optional(),
   round: z.number().int().nonnegative(),
   check: z.string().optional(),
+  /** Commit SHA or patch file from the latest claimed fix. */
+  fixRef: z.string().optional(),
   dispute: Dispute.optional(),
   deferred: Deferral.optional(),
   history: z.array(HistoryEntry),
@@ -97,8 +101,13 @@ export const RawFinding = z.object({
   location: Location,
   description: z.string().min(1),
   evidence: z.string().min(1),
+  remediation: z.string().optional(),
   cvssVector: z.string().optional(),
 });
 export type RawFinding = z.infer<typeof RawFinding>;
 
 export const RawFindings = z.array(RawFinding);
+
+/** What a developer may answer on a handoff form. */
+export const DECISIONS = ["fixed", "not_fixed", "deferred", "dispute"] as const;
+export type Decision = (typeof DECISIONS)[number];
