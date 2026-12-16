@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -149,5 +149,107 @@ describe("errors", () => {
     expect((await run("--ledger", other, "import", FIXTURE)).code).toBe(0);
     expect(load(other).findings).toHaveLength(5);
     expect(ledger().findings).toHaveLength(0);
+  });
+});
+
+describe("handoff and handback rounds", () => {
+  const TODAY = "2026-12-16";
+
+  /** Edits a form on disk the way a developer would. */
+  function fillForm(path: string, values: Record<string, string>, notes = "") {
+    let text = readFileSync(path, "utf8");
+    for (const [key, v] of Object.entries(values)) {
+      text = text.replace(new RegExp(`^${key}:.*$`, "m"), `${key}: ${v}`);
+    }
+    writeFileSync(path, notes ? `${text}\n${notes}\n` : text);
+  }
+
+  it("takes two findings through a round and carries the unfixed one into the next", async () => {
+    await run("init");
+    await run("import", FIXTURE);
+    await run("dedupe");
+    await run("triage", "F-0001", "--status", "open");
+    await run("triage", "F-0003", "--status", "open");
+    await run("triage", "F-0005", "--status", "false_positive", "--reason", "test key");
+
+    // Round 1: forms written.
+    const h1 = await run("handoff", "--today", TODAY);
+    expect(h1.code).toBe(0);
+    expect(h1.out).toContain(`Round 1: handed off 2 findings to ${join("rounds", "round-01")}`);
+    const r1 = join(dir, "rounds", "round-01");
+    expect(readdirSync(r1).sort()).toEqual(["F-0001.md", "F-0003.md", "INDEX.md"]);
+    expect(ledger().findings.filter((f) => f.status === "handed_off").map((f) => [f.id, f.round])).toEqual([
+      ["F-0001", 1],
+      ["F-0003", 1],
+    ]);
+
+    // Forms filled.
+    fillForm(join(r1, "F-0001.md"), { decision: "fixed", fix_ref: "0a1b2c3" }, "Switched to replacements: in sequelize.query.");
+    fillForm(join(r1, "F-0003.md"), { decision: "not_fixed" }, "The login query is still built by hand; it needs the auth refactor.");
+
+    // A dry run changes nothing.
+    const before = readFileSync(join(dir, "ledger.json"), "utf8");
+    const dry = await run("handback", "rounds/round-01", "--dry-run", "--today", TODAY);
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain("F-0001: fixed -> fix_claimed (0a1b2c3)");
+    expect(dry.out).toContain("Dry run: 2 forms would be applied");
+    expect(readFileSync(join(dir, "ledger.json"), "utf8")).toBe(before);
+
+    // Ledger updated.
+    const hb = await run("handback", "rounds/round-01", "--today", TODAY);
+    expect(hb.code).toBe(0);
+    expect(hb.out).toContain("F-0003: not_fixed -> not_fixed");
+    expect(hb.out).toContain("Applied 2 forms.");
+    const [f1, , f3] = ledger().findings;
+    expect(f1).toMatchObject({ status: "fix_claimed", fixRef: "0a1b2c3" });
+    expect(f3?.status).toBe("not_fixed");
+    expect(f3?.history.at(-1)).toMatchObject({ by: "dev", note: "The login query is still built by hand; it needs the auth refactor." });
+
+    // Handing the same folder back twice is refused.
+    const again = await run("handback", "rounds/round-01", "--today", TODAY);
+    expect(again.code).toBe(1);
+    expect(again.err).toContain("F-0001 is fix_claimed, not handed_off");
+
+    // Round 2 carries over only the unfixed finding, with its notes.
+    const h2 = await run("handoff", "--today", TODAY);
+    expect(h2.out).toContain(`Round 2: handed off 1 finding to ${join("rounds", "round-02")}`);
+    expect(h2.out).toContain("Carried over: F-0003");
+    const r2 = join(dir, "rounds", "round-02");
+    expect(readdirSync(r2).sort()).toEqual(["F-0003.md", "INDEX.md"]);
+    const form = readFileSync(join(r2, "F-0003.md"), "utf8");
+    expect(form).toContain("round: 2");
+    expect(form).toContain("## Previous rounds");
+    expect(form).toContain("handed_off -> not_fixed (dev): The login query is still built by hand; it needs the auth refactor.");
+    expect(readFileSync(join(r2, "INDEX.md"), "utf8")).toMatch(/F-0003.*\| yes \|/);
+
+    // A bad form in round 2 is rejected with the file and field named, and nothing changes.
+    fillForm(join(r2, "F-0003.md"), { decision: "fixed" });
+    const before2 = readFileSync(join(dir, "ledger.json"), "utf8");
+    const bad = await run("handback", "rounds/round-02", "--today", TODAY);
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain(
+      "1 problem in rounds/round-02; nothing was changed:\n  F-0003.md: fix_ref: required when decision is fixed",
+    );
+    expect(readFileSync(join(dir, "ledger.json"), "utf8")).toBe(before2);
+
+    // Nothing is ready, so a third handoff writes nothing.
+    const h3 = await run("handoff", "--today", TODAY);
+    expect(h3.out).toContain("Nothing to hand off.");
+    expect(existsSync(join(dir, "rounds", "round-03"))).toBe(false);
+  });
+
+  it("warns about untriaged findings", async () => {
+    await run("init");
+    await run("import", FIXTURE);
+    await run("triage", "F-0001", "--status", "open");
+    const r = await run("handoff", "--today", TODAY);
+    expect(r.out).toContain("Warning: 4 findings are still new and not handed off; triage first.");
+  });
+
+  it("rejects bad --round and --today values", async () => {
+    await run("init");
+    expect((await run("handoff", "--round", "0")).err).toMatch(/whole number/);
+    expect((await run("handoff", "--today", "2026-13-01")).err).toMatch(/real date/);
+    expect((await run("handback", "rounds/round-01", "--today", "soon")).err).toMatch(/real date/);
   });
 });
