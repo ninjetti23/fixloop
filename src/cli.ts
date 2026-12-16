@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { Command, CommanderError, InvalidArgumentError, Option } from "commander";
 import { scoreVector } from "./cvss.js";
 import { fingerprint, normalizeCwe, normalizePath } from "./fingerprint.js";
+import { formatError, handback, readForms } from "./handback.js";
 import { nextRound, planRound, roundDir, writeRound } from "./handoff.js";
 import {
   emptyLedger,
@@ -186,6 +187,41 @@ export async function runCli(args: string[], { cwd }: { cwd: string }): Promise<
       print(`Round ${round}: handed off ${n} finding${n === 1 ? "" : "s"} to ${relative(cwd, dir) || "."}`);
       if (plan.carriedOver.length) print(`Carried over: ${plan.carriedOver.join(", ")}`);
       if (plan.reopened.length) print(`Reopened after deferral: ${plan.reopened.join(", ")}`);
+    });
+
+  program
+    .command("handback <dir>")
+    .description("apply the decisions in a folder of filled-in forms")
+    .option("--dry-run", "check the forms and show what would change, without saving")
+    .option("--allow-blank", "skip forms whose decision is still blank")
+    .option("--today <date>", "treat this YYYY-MM-DD date as today", parseDate)
+    .action((dir: string, opts: { dryRun?: boolean; allowBlank?: boolean; today?: string }) => {
+      const path = ledgerPath();
+      const formDir = resolve(cwd, dir);
+      const ledger = load(path);
+      const { forms, errors: readErrors } = readForms(formDir);
+      const r = handback(ledger, forms, {
+        today: opts.today ?? localToday(),
+        formDir,
+        baseDir: dirname(path),
+        allowBlank: opts.allowBlank,
+      });
+      const errors = [...readErrors, ...r.errors];
+      if (errors.length) {
+        const n = errors.length;
+        throw new Error(
+          `${n} problem${n === 1 ? "" : "s"} in ${dir}; nothing was changed:\n` +
+            errors.map((e) => `  ${formatError(e)}`).join("\n"),
+        );
+      }
+
+      for (const a of r.applied) print(`${a.id}: ${a.decision} -> ${a.to}${a.fixRef ? ` (${a.fixRef})` : ""}`);
+      if (r.skipped.length) print(`Skipped, decision left blank: ${r.skipped.join(", ")}`);
+      const n = r.applied.length;
+      const formCount = `${n} form${n === 1 ? "" : "s"}`;
+      if (opts.dryRun) return print(`Dry run: ${formCount} would be applied; the ledger was not changed.`);
+      save(path, r.ledger);
+      print(`Applied ${formCount}.`);
     });
 
   program
